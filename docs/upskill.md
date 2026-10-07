@@ -1,149 +1,155 @@
 # E-Commerce Storefront Upskill Lab
 
-This guide uses the storefront to teach catalog modeling, guest carts, login cart merge, Stripe Checkout, webhooks, inventory transactions, and full-stack interview prep for commerce systems.
+This guide uses the storefront to teach catalog modeling, guest carts, login cart merge, Stripe Checkout, webhooks, inventory transactions, and interview prep for commerce systems.
 
-## Fast Track
+## Before You Start: This Repo Is Not Runnable On Its Own
 
-**Inferred commands:** from [server/package.json](../server/package.json) and [client/package.json](../client/package.json).
+This repo is a standalone copy of `apps/19-ecommerce-storefront` from the parent monorepo [elirc/newcodex3](https://github.com/elirc/newcodex3). It depends on things that live only there:
 
-| Goal | Command | Status |
-| --- | --- | --- |
-| Install | `npm install` from repo root | Inferred, not run |
-| Run API | `npm run dev -w @learning/ecommerce-storefront-server` | Inferred, not run |
-| Run UI | `npm run dev -w @learning/ecommerce-storefront-client` | Inferred, not run |
-| Seed | `npm run seed -w @learning/ecommerce-storefront-server` | Inferred, not run |
-| Typecheck | `npm run typecheck -w @learning/ecommerce-storefront-server` | Inferred, not run |
+- `@learning/shared` (`packages/shared` in newcodex3) provides `asyncRoute`, `errorHandler`, `requireAuth`, `requireRoles`, and the `ConflictError` / `NotFoundError` classes.
+- [server/tsconfig.json](../server/tsconfig.json) extends `../../../tsconfig.base.json`, which only resolves inside the monorepo.
+- The `-w` workspace commands need the monorepo root `package.json`.
+
+There are no tests and no migrations. Every exercise below is checkable by reading, `grep`, or `node -e`, with nothing installed.
+
+**Inferred commands (not run; only work from the newcodex3 root):**
+
+| Goal | Command |
+| --- | --- |
+| Install | `npm install` |
+| Run API (port 4019 by default) | `npm run dev -w @learning/ecommerce-storefront-server` |
+| Run UI | `npm run dev -w @learning/ecommerce-storefront-client` |
+| Seed (needs `DATABASE_URL` and migrations) | `npm run seed -w @learning/ecommerce-storefront-server` |
+| Typecheck | `npm run typecheck -w @learning/ecommerce-storefront-server` |
 
 First files to open:
 
-1. [schema.prisma](../server/prisma/schema.prisma#L10-L104) - product variants, carts, orders, webhook events.
-2. [cart/service.ts](../server/src/cart/service.ts#L7-L59) - guest/user carts and merge.
-3. [checkout/service.ts](../server/src/checkout/service.ts#L8-L76) - inventory decrement, Stripe session, webhook idempotency.
-4. [catalog/service.ts](../server/src/catalog/service.ts#L6-L41) - product listing and admin upsert.
-5. [App.tsx](../client/src/App.tsx#L17-L63) - variant selection and cart UI.
+1. [index.ts](../server/src/index.ts) - middleware order, the header-based demo user, and the raw-body webhook mount.
+2. [schema.prisma](../server/prisma/schema.prisma#L10-L104) - products, variants, carts, orders, webhook events.
+3. [cart/service.ts](../server/src/cart/service.ts#L7-L59) and [cart/routes.ts](../server/src/cart/routes.ts) - guest/user carts and merge.
+4. [checkout/service.ts](../server/src/checkout/service.ts#L8-L76) and [checkout/routes.ts](../server/src/checkout/routes.ts) - inventory decrement, Stripe session, webhook.
+5. [catalog/service.ts](../server/src/catalog/service.ts#L6-L41) - product listing and admin upsert.
+6. [App.tsx](../client/src/App.tsx#L17-L63) - variant picker and cart mock (local state only, no API calls).
 
-Fast win: add a low-stock badge to [App.tsx](../client/src/App.tsx#L38-L46) when a variant has fewer than five units. Teach-back: explain why variant-level inventory belongs in [ProductVariant](../server/prisma/schema.prisma#L38-L51), not only `Product`.
+Shared helpers referenced below are in the parent repo: [rbac.ts](https://github.com/elirc/newcodex3/blob/main/packages/shared/src/rbac.ts), [http.ts](https://github.com/elirc/newcodex3/blob/main/packages/shared/src/http.ts), [errors.ts](https://github.com/elirc/newcodex3/blob/main/packages/shared/src/errors.ts).
 
 ## System Map
 
 ```text
-React product/cart UI
-  -> cart API with signed cookie or user session
-    -> cart service
-      -> checkout service transaction
-        -> Stripe Checkout
-          -> Stripe webhook
-            -> order status update
+client/App.tsx                     (mock: hardcoded variants, no fetch)
+
+server/src/index.ts                helmet, cors, cookieParser(secret), demo user from headers,
+                                   express.raw for the webhook path, express.json
+  -> /api/cart      cart/routes.ts      signed cartId cookie, zod
+  -> /api/catalog   catalog/routes.ts   public list, admin upsert
+  -> /api/checkout  checkout/routes.ts  requireAuth sessions, unauthenticated webhook
+     -> services -> Prisma (Product, ProductVariant, Cart, CartItem, Order, OrderItem, WebhookEvent)
+     -> Stripe (sessions.create, webhooks.constructEvent)
 ```
 
 | Layer | Owns | Anchors | Must not own |
 | --- | --- | --- | --- |
-| UI | Variant choice, cart display, checkout intent | [App.tsx](../client/src/App.tsx#L17-L63) | Inventory truth |
-| Catalog service | Product reads and admin writes | [catalog/service.ts](../server/src/catalog/service.ts#L6-L41) | Payment side effects |
+| UI | Variant choice, display total | [App.tsx](../client/src/App.tsx#L17-L63) | Inventory or price truth |
+| Catalog service | Product reads and admin writes | [catalog/service.ts](../server/src/catalog/service.ts#L6-L35) | Payment side effects |
 | Cart service | Guest/user cart identity and merge | [cart/service.ts](../server/src/cart/service.ts#L7-L59) | Order payment status |
-| Checkout service | Inventory allocation, order creation, Stripe integration | [checkout/service.ts](../server/src/checkout/service.ts#L8-L76) | UI rendering |
-| Persistence | Products, variants, carts, orders, webhooks | [schema.prisma](../server/prisma/schema.prisma#L27-L104) | Provider API behavior |
+| Checkout service | Stock decrement, order creation, Stripe session, webhook | [checkout/service.ts](../server/src/checkout/service.ts#L8-L76) | UI rendering |
+| Persistence | Uniqueness (`sku`, `userId`, `guestToken`, `[cartId, variantId]`, webhook `id`) | [schema.prisma](../server/prisma/schema.prisma#L38-L104) | Provider behavior |
 
 ## Domain Glossary
 
 | Term | Meaning | Where |
 | --- | --- | --- |
 | Product | Marketed item | [schema.prisma](../server/prisma/schema.prisma#L27-L36) |
-| ProductVariant | Sellable SKU with price and stock | [schema.prisma](../server/prisma/schema.prisma#L38-L51) |
-| Cart | Guest or user-held intent to buy | [schema.prisma](../server/prisma/schema.prisma#L53-L63) |
-| CartItem | Quantity of a variant in cart | [schema.prisma](../server/prisma/schema.prisma#L65-L74) |
-| Order | Durable purchase record | [schema.prisma](../server/prisma/schema.prisma#L76-L86) |
-| WebhookEvent | Idempotency record for provider callbacks | [schema.prisma](../server/prisma/schema.prisma#L100-L104) |
+| ProductVariant | Sellable SKU with its own price and stock | [schema.prisma](../server/prisma/schema.prisma#L38-L51) |
+| Cart | Owned by either a `userId` or a `guestToken` (both unique, both optional) | [schema.prisma](../server/prisma/schema.prisma#L53-L63) |
+| CartItem | Quantity of one variant in one cart | [schema.prisma](../server/prisma/schema.prisma#L65-L74) |
+| Order / OrderItem | Purchase record with price and SKU snapshotted per line | [schema.prisma](../server/prisma/schema.prisma#L76-L98) |
+| WebhookEvent | Provider event id, used for dedupe | [schema.prisma](../server/prisma/schema.prisma#L100-L104) |
 
 ## Key Flows
 
-### Flow: Guest Cart Creation And Add Item
+### Flow: Identity (Demo Only)
 
-| Step | Owner | File | What happens | Risk |
-| --- | --- | --- | --- | --- |
-| Identify cart | Service | [cart/service.ts](../server/src/cart/service.ts#L7-L23) | Uses user id or guest token | Cookie tampering if unsigned |
-| Check stock | Service | [cart/service.ts](../server/src/cart/service.ts#L26-L29) | Rejects item when requested quantity exceeds stock | Stock can change before checkout |
-| Upsert item | Service | [cart/service.ts](../server/src/cart/service.ts#L30-L34) | Adds or increments variant quantity | Exceeding stock after increment is a possible risk |
+There is no login or JWT here. [index.ts](../server/src/index.ts#L15-L20) builds `req.user` from request headers: `x-user-id` makes you that user, and any `x-admin` header makes you `admin`. Treat every "requires admin" claim below as "requires sending a header". This is the first thing to replace before anything is real.
 
-Drill: modify the stock check on paper so it accounts for existing cart quantity.
+### Flow: Guest Cart And Add Item
+
+| Step | File | What happens | Risk |
+| --- | --- | --- | --- |
+| Identify cart | [cart/service.ts](../server/src/cart/service.ts#L7-L24) | Upserts by `userId`, or by `guestToken` (a new UUID if none) | |
+| Set cookie | [cart/routes.ts](../server/src/cart/routes.ts#L13-L17) | Only `GET /api/cart` sets the signed `cartId` cookie | `POST /items` with no cookie creates a fresh guest cart and never tells the browser its token, so the items are orphaned |
+| Check stock | [cart/service.ts](../server/src/cart/service.ts#L27-L28) | Rejects if `variant.stock < input.quantity` | Ignores what is already in the cart; a missing variant is reported as 409, not 404 |
+| Upsert item | [cart/service.ts](../server/src/cart/service.ts#L30-L34) | Creates or increments the line | Repeated adds can exceed stock |
 
 ### Flow: Merge Guest Cart On Login
 
-| Step | Owner | File | What happens | Data shape | Risk |
-| --- | --- | --- | --- | --- | --- |
-| Start | Service | [cart/service.ts](../server/src/cart/service.ts#L37-L44) | Finds guest cart and upserts user cart | `Cart` | User id uniqueness required |
-| Merge | Transaction | [cart/service.ts](../server/src/cart/service.ts#L48-L54) | Upserts each guest item into user cart | `CartItem` | Quantity can exceed stock |
-| Cleanup | Transaction | [cart/service.ts](../server/src/cart/service.ts#L56-L58) | Deletes guest cart and returns user cart | `Cart` | Must not lose items if transaction fails |
-
-Senior noticing: the transaction preserves item merge plus guest cleanup, but does not re-check inventory during merge.
+[mergeGuestCartIntoUserCart](../server/src/cart/service.ts#L37-L59) runs in one transaction: find guest cart, upsert user cart, upsert each line with `increment`, delete guest cart. It does not re-check stock, and its return value includes `items` only (no `variant`/`product`), a different shape from `getOrCreateCart`. The route ([cart/routes.ts](../server/src/cart/routes.ts#L26-L32)) does not clear the now-dangling cookie.
 
 ### Flow: Checkout And Inventory Decrement
 
-| Step | Owner | File | What happens | Risk |
-| --- | --- | --- | --- | --- |
-| Load cart | Service | [checkout/service.ts](../server/src/checkout/service.ts#L8-L13) | Includes items, variants, products | Cart ownership check should be explicit |
-| Allocate inventory | Transaction | [checkout/service.ts](../server/src/checkout/service.ts#L15-L40) | Creates order, checks stock, decrements, creates items, clears cart | Race if stock update is not locked/conditional |
-| Create Stripe session | Provider | [checkout/service.ts](../server/src/checkout/service.ts#L42-L55) | Sends line items and idempotency key | Provider outage after inventory decrement |
-| Store session | Service | [checkout/service.ts](../server/src/checkout/service.ts#L57-L58) | Saves session id | Orphan order if Stripe call fails |
+| Step | File | What happens | Risk |
+| --- | --- | --- | --- |
+| Load cart | [checkout/service.ts](../server/src/checkout/service.ts#L9-L13) | Loads any cart by the `cartId` in the body | No ownership check: any authenticated user can check out any cart id |
+| Allocate | [checkout/service.ts](../server/src/checkout/service.ts#L15-L40) | Creates order, re-reads each variant, checks stock, decrements, snapshots line, clears cart | Read-then-decrement is not conditional and not locked, so two checkouts can both pass the check |
+| Stripe session | [checkout/service.ts](../server/src/checkout/service.ts#L42-L55) | Line items use `item.variant.priceCents` from the cart read **before** the transaction | Order total uses the price read inside the transaction (L24); if a price changed in between, Stripe charges a different amount than `totalCents` |
+| Store session | [checkout/service.ts](../server/src/checkout/service.ts#L57-L58) | Saves session id | If Stripe fails, stock is already decremented and the order stays `PENDING` forever |
 
 ### Flow: Stripe Webhook Marks Order Paid
 
-| Step | Owner | File | What happens | Risk |
-| --- | --- | --- | --- | --- |
-| Idempotency | Service | [checkout/service.ts](../server/src/checkout/service.ts#L61-L65) | Records event id once | Race if two handlers process same event |
-| Dispatch | Service | [checkout/service.ts](../server/src/checkout/service.ts#L67-L73) | Handles checkout completed | Missing signature verification in non-prod path |
-| Persist | DB | [schema.prisma](../server/prisma/schema.prisma#L76-L86) | Updates order status to `PAID` | Must not trust client success URL |
+| Step | File | What happens | Risk |
+| --- | --- | --- | --- |
+| Body | [index.ts](../server/src/index.ts#L21-L22) | `express.raw` runs first on the webhook path, so `req.body` is a `Buffer`; `express.json` then skips it | Correct for signature verification |
+| Verify | [checkout/routes.ts](../server/src/checkout/routes.ts#L17-L24) | Verifies only if `STRIPE_WEBHOOK_SECRET` **and** a signature header exist; otherwise uses `req.body` as the event | In the fallback the "event" is a raw Buffer, so `event.id` is `undefined` and the handler fails. Even if it parsed, an unsigned path would let anyone mark orders paid |
+| Dedupe | [checkout/service.ts](../server/src/checkout/service.ts#L62-L65) | `findUnique` then `create` | Two concurrent deliveries can both pass `findUnique`; the second `create` hits the primary key and returns 500 |
+| Effect | [checkout/service.ts](../server/src/checkout/service.ts#L67-L73) | Sets order `PAID` | The event row is written **before** the effect. If the update fails, Stripe's retry is answered `{ duplicate: true }` and the order is never paid |
 
 ## Stack Mastery
 
-**Transactions and consistency:** [checkout/service.ts](../server/src/checkout/service.ts#L15-L40) is the core commerce invariant: stock decrement, order creation, and cart clearing must behave as one unit. Senior interview answer discusses conditional updates, row locks, reservation windows, and payment failure compensation.
+**Transactions:** [checkout/service.ts](../server/src/checkout/service.ts#L15-L40) groups stock decrement, order lines, and cart clearing. A transaction gives atomicity, not mutual exclusion. Senior answer: conditional decrement (`updateMany where stock >= qty`, check `count`), or `SELECT ... FOR UPDATE`, plus a reservation/compensation story for payment failure.
 
-**Idempotency:** Stripe Checkout uses an idempotency key at [checkout/service.ts](../server/src/checkout/service.ts#L42-L55), and webhooks are deduplicated at [checkout/service.ts](../server/src/checkout/service.ts#L61-L65). Mid-level answer distinguishes client retry idempotency from provider webhook idempotency.
+**Idempotency:** two different kinds live here. Client-side: Stripe `idempotencyKey: checkout:${order.id}` ([L55](../server/src/checkout/service.ts#L55)), which only protects retries of the same order, not a double-clicked checkout (that creates two orders). Provider-side: `WebhookEvent` dedupe.
 
-**React derived totals:** [App.tsx](../client/src/App.tsx#L17-L23) derives total from cart state. Pitfall: never trust client totals for charging.
+**Prisma upsert needs a unique key:** `userId`, `guestToken`, `cartId_variantId`, and `sku` are all `@unique` in the schema, which is what makes each upsert legal.
 
-**Prisma upsert:** Cart and variant writes use upsert at [cart/service.ts](../server/src/cart/service.ts#L18-L23) and [catalog/service.ts](../server/src/catalog/service.ts#L26-L32). Strong answer includes uniqueness requirements.
+**Admin upsert:** [catalog/service.ts](../server/src/catalog/service.ts#L22-L34) writes the product, then upserts variants by SKU with `Promise.all`, outside any transaction. A failure leaves a partial product. Because the `update` branch does not touch `productId`, sending a SKU that belongs to another product silently edits that other product's variant.
 
-## Pattern Cards
+**React derived totals:** [App.tsx](../client/src/App.tsx#L21) derives `total` with `useMemo`; display only, never authoritative.
 
-### Pattern: Variant As Sellable Unit
+## Exercises
 
-**Problem:** Product attributes have distinct stock/price/SKU.
-**Real example:** [schema.prisma](../server/prisma/schema.prisma#L38-L51).
-**Second example:** UI variant selection at [App.tsx](../client/src/App.tsx#L38-L44).
-**Failure modes:** decrementing product-level stock when SKUs differ.
-**Drill:** Add "material" as a variant attribute and list impacted files.
+Each exercise has a **Check** you can run against the code as it is.
 
-### Pattern: Guest-To-User Cart Merge
+1. **Find the identity source.** Goal: explain how a request becomes an admin.
+   **Check:** `grep -n "x-admin" server/src/index.ts` prints line 17. Write one sentence on why this is acceptable in a learning scaffold and what replaces it in production.
 
-**Problem:** Preserve guest shopping intent after login.
-**Real example:** [cart/service.ts](../server/src/cart/service.ts#L37-L59).
-**Second example:** `Cart` supports both `userId` and `guestToken` at [schema.prisma](../server/prisma/schema.prisma#L53-L63).
-**Failure modes:** duplicate carts, lost guest items, stock overcommit.
+2. **Explain the webhook body.** Goal: say what type `req.body` has inside the webhook handler and why.
+   **Check:** `grep -n "express.raw\|express.json" server/src/index.ts` prints lines 21 and 22 (raw first). Then explain why the no-secret fallback at [checkout/routes.ts](../server/src/checkout/routes.ts#L19-L21) cannot work.
 
-### Pattern: Webhook Idempotency Table
+3. **Fix the cart stock check on paper.** Goal: rewrite the guard so it accounts for the existing line quantity.
+   **Check:** `grep -n "variant.stock < input.quantity" server/src/cart/service.ts` prints line 28; your version must read the current `CartItem` (or use a conditional write) before comparing.
 
-**Problem:** Providers retry events.
-**Real example:** [checkout/service.ts](../server/src/checkout/service.ts#L61-L65).
-**Second example:** schema model at [schema.prisma](../server/prisma/schema.prisma#L100-L104).
-**Failure modes:** process event twice, store event after side effect, no unique id.
+4. **Spot the two prices.** Goal: find where the order total and the Stripe charge get their prices.
+   **Check:** `grep -n "priceCents" server/src/checkout/service.ts` prints lines 24, 32, and 51. Lines 24 and 32 use `variant` (read inside the transaction); line 51 uses `item.variant` (read before it).
 
-### Pattern: Server-Trusted Money
+5. **Prove there is no ownership check.** Goal: show checkout never compares the cart's owner with the actor.
+   **Check:** `grep -n "userId\|cart.user" server/src/checkout/service.ts` prints only line 17 (the order create). Draft the guard you would add after line 13.
 
-**Problem:** Clients can lie about totals.
-**Real example:** totals calculated from variant prices in [checkout/service.ts](../server/src/checkout/service.ts#L19-L39).
-**Second example:** UI total is display-only at [App.tsx](../client/src/App.tsx#L21-L59).
-**Failure modes:** accepting price from browser.
+6. **Order the webhook steps.** Goal: list the four Prisma calls in `handleStripeWebhook` and say which order would make retries safe.
+   **Check:** `grep -n "webhookEvent\|order.update" server/src/checkout/service.ts` shows `findUnique` (62), `create` (65), then `order.update` (71). A safe design does the effect and the event insert in one transaction.
+
+7. **Find dead enum values.** Goal: list `OrderStatus` values the code never sets.
+   **Check:** `grep -rn "FULFILLING\|SHIPPED\|CANCELLED" server/src | wc -l` prints `0`. Only `PENDING` (default) and `PAID` are used.
+
+8. **Mock vs seed parity.** Goal: confirm the client mock matches the seed data.
+   **Check:** `grep -c "sku:" server/prisma/seed.ts` prints `3`; the three variants in [App.tsx](../client/src/App.tsx#L11-L15) have the same colors, sizes, prices, and stock. Then: `node -e 'console.log("$"+((12900+14900*2)/100).toFixed(2))'` prints `$427.00`, the total the UI shows for one Black/Small plus two Black/Large. Note the UI lets you add more units than `stock`, and its Checkout button has no `onClick`.
 
 ## Code Reading Gym
 
-Annotation drills:
-
-1. [cart/service.ts](../server/src/cart/service.ts#L7-L23): annotate identity source and uniqueness constraints.
-2. [cart/service.ts](../server/src/cart/service.ts#L37-L59): annotate transaction and failure behavior.
-3. [checkout/service.ts](../server/src/checkout/service.ts#L15-L40): annotate consistency invariants.
-4. [checkout/service.ts](../server/src/checkout/service.ts#L61-L76): annotate webhook idempotency.
-5. [App.tsx](../client/src/App.tsx#L23-L29): annotate immutable cart update.
+1. [cart/service.ts](../server/src/cart/service.ts#L7-L24): identity source and the unique keys each upsert relies on.
+2. [cart/service.ts](../server/src/cart/service.ts#L37-L59): what is rolled back if the transaction fails halfway.
+3. [checkout/service.ts](../server/src/checkout/service.ts#L15-L40): which invariant the transaction protects and which it does not.
+4. [checkout/service.ts](../server/src/checkout/service.ts#L61-L76): webhook idempotency and its ordering bug.
+5. [App.tsx](../client/src/App.tsx#L23-L29): immutable cart update.
 
 Fake-code contrast:
 
@@ -152,90 +158,75 @@ Fake-code contrast:
 await prisma.order.create({ data: { totalCents: req.body.totalCents } });
 ```
 
-Better shape: compute totals from trusted variant prices inside [checkout/service.ts](../server/src/checkout/service.ts#L19-L39).
+Better shape: compute totals from variant prices on the server, as [checkout/service.ts](../server/src/checkout/service.ts#L19-L39) does.
 
-Review kata: a PR marks an order paid after the frontend returns from `success_url`. Blocking finding: payment status must come from webhook handling at [checkout/service.ts](../server/src/checkout/service.ts#L67-L72).
+Review kata: a PR marks an order paid when the browser lands on `success_url`. Blocking finding: payment status must come from the verified webhook.
 
 ## Quality Engineering
 
-Testing recipes:
+No tests exist. Recipes to write first:
 
-- Guest cart creation returns same cart for same token at [cart/service.ts](../server/src/cart/service.ts#L17-L23).
-- Merge preserves quantities and deletes guest cart at [cart/service.ts](../server/src/cart/service.ts#L48-L57).
-- Checkout rejects insufficient stock at [checkout/service.ts](../server/src/checkout/service.ts#L19-L23).
-- Webhook duplicate returns `{ duplicate: true }` at [checkout/service.ts](../server/src/checkout/service.ts#L61-L64).
-- Admin upsert creates/updates variants by SKU at [catalog/service.ts](../server/src/catalog/service.ts#L26-L32).
+- Same guest token returns the same cart ([cart/service.ts](../server/src/cart/service.ts#L17-L23)).
+- Merge sums quantities and deletes the guest cart ([cart/service.ts](../server/src/cart/service.ts#L48-L57)).
+- Checkout rejects insufficient stock ([checkout/service.ts](../server/src/checkout/service.ts#L20-L21)) and rejects someone else's cart (fails today).
+- Duplicate webhook returns `{ duplicate: true }` ([checkout/service.ts](../server/src/checkout/service.ts#L62-L63)).
+- Admin upsert creates/updates variants by SKU ([catalog/service.ts](../server/src/catalog/service.ts#L26-L32)).
 
 Debug scenarios:
 
-1. Guest cart disappears after login: inspect [mergeGuestCartIntoUserCart](../server/src/cart/service.ts#L37-L59).
-2. Inventory goes negative: inspect checkout stock check and decrement at [checkout/service.ts](../server/src/checkout/service.ts#L19-L24).
-3. Order stuck pending: inspect webhook event handling at [checkout/service.ts](../server/src/checkout/service.ts#L67-L72).
-4. Product variant missing in catalog: inspect [upsertProduct](../server/src/catalog/service.ts#L14-L35).
-5. Duplicate webhook effects: inspect [WebhookEvent](../server/prisma/schema.prisma#L100-L104).
+1. Guest items vanish: was the `cartId` cookie ever set? Only `GET /api/cart` sets it.
+2. Inventory goes negative: read-then-decrement at [checkout/service.ts](../server/src/checkout/service.ts#L20-L23).
+3. Order stuck `PENDING`: Stripe failure after commit, or a webhook whose effect failed after the event row was written.
+4. Stripe amount differs from `totalCents`: price changed between the two reads.
 
 Security checklist:
 
-- Never trust client totals or variant prices.
-- Verify Stripe signatures in production.
-- Checkout must confirm cart ownership before creating an order.
-- Admin product routes must require admin role.
-- Signed, HTTP-only cart cookies are appropriate; add CSRF strategy for cookie-auth mutations.
-- Do not log payment secrets or webhook payload secrets.
+- Replace header identity ([index.ts](../server/src/index.ts#L15-L20)) with real auth.
+- `COOKIE_SECRET` and `STRIPE_SECRET_KEY` fall back to hardcoded defaults ([index.ts](../server/src/index.ts#L14), [checkout/service.ts](../server/src/checkout/service.ts#L6)); fail fast instead.
+- Never accept an unverified webhook; remove the fallback branch.
+- Check cart ownership in checkout.
+- Cookie-authenticated mutations need a CSRF strategy (`sameSite: "lax"` helps but is not the whole answer).
 
 ## Contribution Practice
 
 Good first tickets:
 
-1. Add low-stock UI badge. Anchor: [App.tsx](../client/src/App.tsx#L38-L46).
-2. Add cart quantity stock guard including existing quantity. Anchor: [cart/service.ts](../server/src/cart/service.ts#L26-L34).
-3. Add webhook event type enum or constants. Anchor: [checkout/service.ts](../server/src/checkout/service.ts#L67-L72).
-4. Add empty cart UI state. Anchor: [App.tsx](../client/src/App.tsx#L50-L59).
-5. Add test plan for guest cart merge. Anchor: [cart/service.ts](../server/src/cart/service.ts#L37-L59).
+1. Low-stock badge (stock < 5) in [App.tsx](../client/src/App.tsx#L38-L46).
+2. Cart stock guard including existing quantity ([cart/service.ts](../server/src/cart/service.ts#L26-L34)).
+3. Set the `cartId` cookie in `POST /items` too ([cart/routes.ts](../server/src/cart/routes.ts#L19-L24)).
+4. Return 404 for a missing variant instead of 409.
+5. Use Stripe price data from the same read as `totalCents`.
 
 Mid-level tickets:
 
-1. Add explicit cart ownership check to checkout.
-2. Add inventory reservation expiration for abandoned checkout sessions.
-3. Add order history endpoint and UI.
-4. Add admin inventory adjustment audit log.
+1. Cart ownership check in checkout.
+2. Conditional stock decrement and a test for two concurrent checkouts.
+3. Webhook effect + event insert in one transaction.
+4. Order history endpoint (`Order` has a `userId` relation but no route reads it).
 
 Senior projects:
 
-1. Design robust payment state machine with cancellation and refund states.
-2. Design concurrency-safe inventory allocation using conditional updates or row locks.
-3. Design a webhook processing queue with retries and dead-letter handling.
+1. Payment state machine with cancellation and refunds (the unused `CANCELLED` status is a start).
+2. Inventory reservation with expiry for abandoned Stripe sessions.
+3. Webhook processing queue with retries and dead-letter handling.
 
 ## Interview Prep From This App
 
-Language/runtime:
-
-- Explain `Promise.all` in [catalog/service.ts](../server/src/catalog/service.ts#L26-L32), and when parallel writes are safe.
-
-Framework:
-
-- Why is the total derived with `useMemo` in [App.tsx](../client/src/App.tsx#L21-L21), and why is it not authoritative?
-
-System design:
-
-- Design a checkout system. Junior: cart and order. Mid-level: Stripe session and webhooks. Senior: inventory locks/reservations, idempotency, retries, compensation, fraud, observability.
-
-Code review:
-
-- What would you block if a PR accepts `priceCents` from the browser?
-
-Behavioral:
-
-- "Tell me about protecting a critical invariant." Use inventory decrement in [checkout/service.ts](../server/src/checkout/service.ts#L19-L24).
+- `Promise.all` in [catalog/service.ts](../server/src/catalog/service.ts#L26-L32): when are parallel writes safe, and what happens on partial failure?
+- Why is the UI total not authoritative?
+- Design a checkout system. Junior: cart and order. Mid-level: Stripe session and webhooks. Senior: reservations, idempotency, compensation, observability.
+- What would you block if a PR accepted `priceCents` from the browser?
 
 ## Risk Register
 
 | Risk | Evidence | Impact | Confidence | Suggested fix |
 | --- | --- | --- | --- | --- |
-| Checkout lacks explicit cart ownership check | [checkout/service.ts](../server/src/checkout/service.ts#L8-L13) | IDOR purchase/order issue | Medium | Ensure cart belongs to actor |
-| Inventory race possible | [checkout/service.ts](../server/src/checkout/service.ts#L19-L24) | Oversell | Medium | Row lock or conditional decrement |
-| Inventory decremented before Stripe session succeeds | [checkout/service.ts](../server/src/checkout/service.ts#L15-L57) | Orphan reservation/order | Medium | Reservation state and compensation |
+| Checkout of another user's cart | [checkout/service.ts](../server/src/checkout/service.ts#L9-L13) | IDOR | Confirmed by reading | Compare cart owner with actor |
+| Oversell | [checkout/service.ts](../server/src/checkout/service.ts#L20-L23) | Negative stock | Medium | Conditional decrement or row lock |
+| Webhook effect lost on failure | [checkout/service.ts](../server/src/checkout/service.ts#L65-L71) | Paid order stays `PENDING` | Confirmed by reading | One transaction for event + effect |
+| Charge differs from order total | Lines 24 vs 51 | Accounting mismatch | Low likelihood, confirmed path | Single price read |
+| Header-based admin | [index.ts](../server/src/index.ts#L17) | Anyone can upsert products | Confirmed (demo by design) | Real auth |
 
 ## Verification Notes
 
-Inspected on 2026-07-04: cart service, checkout service, catalog service, Prisma schema, React app, package scripts. Commands were limited to file inspection; no provider integrations or tests were run.
+Re-verified on 2026-10-06 by reading every file in this repo plus `packages/shared` in the parent newcodex3 repo. All grep and `node -e` checks above were executed and their outputs quoted. Nothing was installed, built, or run as a server; no Stripe calls were made.
